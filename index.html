@@ -269,10 +269,6 @@ tr:hover td{background:rgba(255,255,255,.015);}
           <input id="cName" type="text" placeholder="캐릭터명" maxlength="30" onkeydown="if(event.key==='Enter')addManual()">
         </div>
         <div class="fg">
-          <label class="lbl">아이템레벨</label>
-          <input id="cIlvl" type="number" placeholder="1640" min="0" max="2000" step="0.1">
-        </div>
-        <div class="fg">
           <label class="lbl">클래스</label>
           <div class="combo-wrap">
             <input id="cClass" type="text" placeholder="클래스 입력 또는 선택" autocomplete="off"
@@ -488,6 +484,32 @@ function getTimeVal() {
 }
 function diffCls(d){return{'노말':'normal','하드':'hard','솔로':'solo'}[d]||'normal';}
 function parseIlvl(s){return parseFloat(String(s||'0').replace(/,/g,''))||0;}
+/* ─── 전투력 (12-26) ── 캐릭터마다 app_settings에 key='power:캐릭터id'로 저장 */
+function fmtPower(p){return p?Number(p).toLocaleString('ko-KR',{maximumFractionDigits:2}):'—';}
+const byPower=(a,b)=>(b.power||0)-(a.power||0)||(b.item_level||0)-(a.item_level||0);
+function topByLevel(list){return list.reduce((m,c)=>(c.item_level||0)>(m.item_level||0)?c:m,list[0]);}
+async function fetchProfile(name){
+  const res=await fetch(`https://developer-lostark.game.onstove.com/armories/characters/${encodeURIComponent(name)}/profiles`,
+    {headers:{accept:'application/json',authorization:'bearer '+LOSTARK_API_KEY}});
+  if(res.status===429) throw new Error('조회가 너무 많아요. 1분 뒤 다시 해주세요.');
+  if(!res.ok) throw new Error('전투력 조회 오류 '+res.status);
+  return await res.json();  // 없는 캐릭터면 null
+}
+async function fetchPower(name){
+  try{const d=await fetchProfile(name);return parseIlvl(d?.CombatPower)||null;}catch(e){console.warn(name,e.message);return null;}
+}
+async function loadPowers(){
+  const {data,error}=await sb.from('app_settings').select('key,value').like('key','power:%');
+  if(error){console.warn('전투력 로딩 실패',error.message);return {};}
+  return Object.fromEntries((data||[]).map(r=>[r.key.slice(6),Number(r.value)||null]));
+}
+async function savePowers(list){  // [{id,power}] 조회 못 한 건 예전 값을 그대로 둔다
+  const rows=list.filter(x=>x.power).map(x=>({key:'power:'+x.id,value:x.power}));
+  if(!rows.length)return;
+  const {error}=await sb.from('app_settings').upsert(rows,{onConflict:'key'});
+  if(error)throw new Error('전투력 저장 실패: '+error.message);
+}
+async function dropPowers(ids){await sb.from('app_settings').delete().in('key',ids.map(i=>'power:'+i));}
 function toast(msg,type='ok'){
   const c=document.getElementById('toasts');
   const el=document.createElement('div');
@@ -777,9 +799,9 @@ function renderCharGroups() {
   let html = '';
 
   Object.values(grouped).forEach(group => {
-    // 캐릭터는 템렙 내림차순
-    group.chars.sort((a, b) => (b.item_level || 0) - (a.item_level || 0));
-    const topName = group.chars[0]?.name || '불러온 캐릭터';
+    // 캐릭터는 전투력 내림차순 (원정대 이름은 그대로 두려고 템렙 1등 캐릭터로)
+    group.chars.sort(byPower);
+    const topName = topByLevel(group.chars)?.name || '불러온 캐릭터';
     const ids = JSON.stringify(group.chars.map(c=>c.id));
     const groupId = group.chars[0].roster_group;
     html += `<div class="char-group">
@@ -795,7 +817,7 @@ function renderCharGroups() {
   });
 
   if (ungrouped.length > 0) {
-    ungrouped.sort((a, b) => (b.item_level || 0) - (a.item_level || 0));
+    ungrouped.sort(byPower);
     html += `<div class="char-group">
       <div class="group-label">직접 추가</div>
       <div class="char-btns">${ungrouped.map(charBtnHtml).join('')}</div>
@@ -808,10 +830,10 @@ function renderCharGroups() {
 
 function charBtnHtml(c) {
   const on = selectedChars.has(c.id);
-  const ilvl = c.item_level ? `(${c.item_level})` : '';
+  const pw = c.power ? ` (${fmtPower(c.power)})` : '';
   return `<div class="char-btn${on?' active':''}" id="cb-${c.id}">
     <div class="cb-inner" onclick="toggleChar('${c.id}')">
-      <span class="cb-name">${esc(c.name)}${ilvl}</span>
+      <span class="cb-name">${esc(c.name)}${pw}</span>
       ${c.class ? `<span class="cb-meta">${esc(c.class)}</span>` : ''}
     </div>
     <span class="cb-del" onclick="delChar('${c.id}')" title="삭제">×</span>
@@ -833,7 +855,8 @@ async function loadChars() {
   if(!sb) return;
   const {data,error} = await sb.from('characters').select('*').order('created_at',{ascending:true});
   if(error){toast('캐릭터 로딩 실패: '+error.message,'err');return;}
-  chars = data||[];
+  const powers = await loadPowers();
+  chars = (data||[]).map(c=>({...c,power:powers[c.id]||null}));
   fillDropdowns();
   renderCharGroups();
   syncClassDatalist();
@@ -904,13 +927,13 @@ function fillDropdowns() {
 async function addManual() {
   if(!sb)return;
   const name=document.getElementById('cName').value.trim();
-  const ilvl=document.getElementById('cIlvl').value;
   const cls=document.getElementById('cClass').value;
   if(!name){toast('캐릭터명을 입력해주세요.','err');return;}
-  const {error}=await sb.from('characters').insert([{name,item_level:ilvl?parseFloat(ilvl):null,class:cls||null}]);
+  let prof=null; try{prof=await fetchProfile(name);}catch(e){console.warn(e.message);}
+  const {data:added,error}=await sb.from('characters').insert([{name,item_level:parseIlvl(prof?.ItemAvgLevel)||null,class:cls||prof?.CharacterClassName||null}]).select('id');
   if(error){toast('추가 실패: '+error.message,'err');return;}
   document.getElementById('cName').value='';
-  document.getElementById('cIlvl').value='';
+  const pw=parseIlvl(prof?.CombatPower); if(pw&&added?.[0]) try{await savePowers([{id:added[0].id,power:pw}]);}catch(e){toast(e.message,'err');}
   document.getElementById('cClass').value='';
   toggleForm('manual');
   toast(name+' 추가 완료');
@@ -938,7 +961,10 @@ async function syncRosterGroup(groupId) {
       const {error} = await sb.from('characters').update({item_level:newIlvl, class:ac.CharacterClassName||null}).eq('id',cid);
       if(!error) updated++;
     }
-    toast(`${updated}명 템렙 업데이트 완료`);
+    const got = await Promise.all(groupChars.map(async c=>({id:c.id,name:c.name,power:await fetchPower(c.name)})));
+    await savePowers(got);
+    const miss = got.filter(x=>!x.power).map(x=>x.name);
+    toast(`${got.length-miss.length}명 전투력 업데이트 완료`+(miss.length?` · 조회 안 됨: ${miss.join(', ')}`:''));
     await loadChars();
   } catch(e) {
     toast('업데이트 실패: '+e.message,'err');
@@ -950,6 +976,7 @@ async function delRosterGroup(ids) {
   if(!sb)return;
   const {error}=await sb.from('characters').delete().in('id',ids);
   if(error){toast('삭제 실패: '+error.message,'err');return;}
+  await dropPowers(ids);
   ids.forEach(id=>selectedChars.delete(id));
   toast('원정대 삭제 완료');
   await loadChars();
@@ -961,6 +988,7 @@ async function delChar(id) {
   if(!sb)return;
   const {error}=await sb.from('characters').delete().eq('id',id);
   if(error){toast('삭제 실패: '+error.message,'err');return;}
+  await dropPowers([id]);
   selectedChars.delete(id);
   toast('캐릭터 삭제 완료');
   await loadChars();
@@ -979,8 +1007,9 @@ async function lookupAPI() {
     if(data?.error) throw new Error(data.error);
     if(!Array.isArray(data)) throw new Error('응답 형식 오류: '+JSON.stringify(data).slice(0,100));
     if(!data.length) throw new Error('캐릭터를 찾을 수 없습니다.');
-    // 템렙 내림차순 정렬
-    data.sort((a,b)=>parseIlvl(b.ItemMaxLevel||b.ItemAvgLevel)-parseIlvl(a.ItemMaxLevel||a.ItemAvgLevel));
+    // 전투력을 같이 불러와 내림차순 정렬
+    await Promise.all(data.map(async c=>{c.power=await fetchPower(c.CharacterName);}));
+    data.sort((a,b)=>(b.power||0)-(a.power||0));
     apiResults=data;
     showImportModal(data);
   } catch(e){toast('조회 실패: '+e.message,'err');}
@@ -991,7 +1020,6 @@ function showImportModal(results) {
   const existNames = new Set(chars.map(c=>c.name.toLowerCase()));
   document.getElementById('modalTitle').textContent=`로스터 검색 결과 (${results.length}명)`;
   document.getElementById('modalBody').innerHTML = results.map((c,i)=>{
-    const ilvl=parseIlvl(c.ItemMaxLevel || c.ItemAvgLevel);
     const exists=existNames.has(c.CharacterName.toLowerCase());
     return `<div class="ic-card ${exists?'ic-exists':''}" id="ic-${i}" onclick="${exists?'':` toggleIC(${i})`}">
       <div class="ic-check" id="ic-chk-${i}">${exists?'✓':''}</div>
@@ -1000,7 +1028,7 @@ function showImportModal(results) {
         <div class="ic-meta">${esc(c.ServerName)} · ${esc(c.CharacterClassName)} · Lv.${c.CharacterLevel}</div>
       </div>
       <div style="text-align:right;">
-        <div class="ic-ilvl">${ilvl>0?ilvl.toLocaleString():'—'}</div>
+        <div class="ic-ilvl">${fmtPower(c.power)}</div>
         ${exists?'<div class="ic-exists-tag">이미 등록됨</div>':''}
       </div>
     </div>`;
@@ -1027,8 +1055,9 @@ async function importSelected() {
     const c=apiResults[i];
     return {name:c.CharacterName,item_level:parseIlvl(c.ItemMaxLevel||c.ItemAvgLevel)||null,class:c.CharacterClassName||null,server:c.ServerName||null,roster_group:rosterGroupId};
   });
-  const {error}=await sb.from('characters').insert(rows);
+  const {data:added,error}=await sb.from('characters').insert(rows).select('id,name');
   if(error){toast('추가 실패: '+error.message,'err');btn.disabled=false;btn.textContent='선택 추가';return;}
+  try{await savePowers((added||[]).map(a=>({id:a.id,power:apiResults.find(r=>r.CharacterName===a.name)?.power})));}catch(e){toast(e.message,'err');}
   toast(`${rows.length}명 추가 완료`);
   selectedIC.clear();closeModal();
   document.getElementById('apiName').value='';
@@ -1283,8 +1312,8 @@ function renderHwTab() {
     }
   });
   const groupList = Object.entries(groups).map(([gid, gchars]) => {
-    gchars.sort((a,b) => (b.item_level||0) - (a.item_level||0));
-    return { gid, gchars, topName: gchars[0]?.name || '원정대' };
+    gchars.sort(byPower);
+    return { gid, gchars, topName: topByLevel(gchars)?.name || '원정대' };
   });
 
   if(!groupList.length) {
@@ -1314,7 +1343,7 @@ function selectHwGroup(btn, gid) {
 async function loadHwData() {
   if(!sb || !hwGroupId) return;
   const groupChars = chars.filter(c => c.roster_group === hwGroupId);
-  groupChars.sort((a,b) => (b.item_level||0) - (a.item_level||0));
+  groupChars.sort(byPower);
   if(!groupChars.length) return;
 
   const { start, end } = getWeekRange();
@@ -1367,7 +1396,7 @@ function renderHwData(groupChars, records) {
     return `<div style="background:var(--card);border:1px solid ${allDone?'var(--success)':'var(--border)'};border-radius:10px;padding:14px 16px;flex:1;min-width:160px;max-width:230px;">
       <div style="margin-bottom:10px;padding-bottom:8px;border-bottom:1px solid var(--border);">
         <div style="font-weight:700;font-size:.92rem;color:${allDone?'var(--success)':'var(--text)'};">${esc(c.name)}</div>
-        <div style="font-size:.7rem;color:var(--muted);margin-top:2px;">${c.class?esc(c.class)+' · ':''}${c.item_level||'—'}</div>
+        <div style="font-size:.7rem;color:var(--muted);margin-top:2px;">${c.class?esc(c.class)+' · ':''}전투력 ${fmtPower(c.power)}</div>
       </div>
       ${raidRows}
       ${eventRow}
